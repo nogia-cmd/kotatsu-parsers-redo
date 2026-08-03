@@ -521,41 +521,52 @@ internal class Comix(context: MangaLoaderContext) :
 
     private suspend fun getChapters(manga: Manga): List<MangaChapter> {
         val hashId = manga.url.substringAfter("/title/")
-        val allChapters = loadAllChapters(hashId)
-        val parsed = (0 until allChapters.length()).map { allChapters.getJSONObject(it) }
+        val payload = loadAllChapters(hashId)
+        val rawItems = payload.optJSONArray("items") ?: return emptyList()
+        val parsed = (0 until rawItems.length()).mapNotNull { rawItems.optJSONObject(it) }
+        if (parsed.isEmpty()) {
+            return emptyList()
+        }
 
-        // Comix mixes many scanlation teams into one list, which is messy to read
-        // and full of duplicates. Pick the single most consistent team (best
-        // coverage of the whole range, present at both the newest and oldest
-        // chapters) and keep only its chapters, deduplicated per number.
-        // Keep every scanlation team.
-        // Kotatsu will separate them using the branch field.
-        val chapters = dedupByNumberAndBranch(parsed)
+        // The script sends the shared URL prefix and the group list once and has
+        // every chapter reference them by index — see [CHAPTER_SCRIPT].
+        val urlPrefix = payload.optString("prefix")
+        val groups = payload.optJSONArray("groups")
+
+        // Every scanlation team is kept: each one becomes its own branch, so the
+        // reader gets the site's full "All groups" list with a translation
+        // picker rather than a single team chosen for it.
+        //
+        // The site serves chapters newest-first and the capture script merges
+        // several pages, so order the list here instead of trusting either.
+        val chapters = parsed.sortedBy { it.optDouble("n", 0.0) }
 
         val chaptersBuilder = ChaptersListBuilder(chapters.size)
         for (chapterData in chapters) {
-            val chapterId = chapterData.getLong("id")
-            val number = chapterData.getDouble("number").toFloat()
-            val name = chapterData.optString("name", "").nullIfEmpty()
-            val scanlator = teamNameOf(chapterData)
+            val chapterId = chapterData.optLong("i")
+            val number = chapterData.optDouble("n", 0.0).toFloat()
+            val name = chapterData.optString("t").nullIfEmpty()
+            val scanlator = teamNameOf(groups?.optJSONObject(chapterData.optInt("g", -1)))
+            val label = number.toChapterUrlPart()
             val title = if (name != null) {
-                "Chapter $number: $name"
+                "Chapter $label: $name"
             } else {
-                "Chapter $number"
+                "Chapter $label"
             }
-            // Prefer the canonical path the API provides — it carries the full
-            // title slug (e.g. `/title/x0ynk-villains.../<id>-chapter-N`). The
-            // hashId-only path 404s in the reader.
-            val chapterUrl = chapterData.optString("url").nullIfEmpty()
-                ?: "/title/$hashId/$chapterId-chapter-${number.toChapterUrlPart()}"
+            // Prefer the canonical path the site itself links to — it carries the
+            // full title slug (e.g. `/title/x0ynk-villains.../<id>-chapter-N`).
+            // The hashId-only path 404s in the reader.
+            val chapterUrl = chapterData.optString("u").nullIfEmpty()
+                ?.let { urlPrefix + it }
+                ?: "/title/$hashId/$chapterId-chapter-$label"
             chaptersBuilder.add(
                 MangaChapter(
                     id = generateUid("$scanlator-$chapterId"),
                     title = title,
                     number = number,
-                    volume = 0,
+                    volume = chapterData.optIntOrNull("v")?.coerceAtLeast(0) ?: 0,
                     url = chapterUrl,
-                    uploadDate = parseRelativeDate(chapterData.optString("createdAtFormatted")),
+                    uploadDate = chapterUploadDate(chapterData),
                     source = source,
                     scanlator = scanlator,
                     branch = scanlator,
@@ -563,174 +574,45 @@ internal class Comix(context: MangaLoaderContext) :
             )
         }
 
-        return chaptersBuilder.toList().reversed()
+        return chaptersBuilder.toList()
     }
 
-    private fun teamKeyOf(chapter: JSONObject): String {
-        val group = chapter.optJSONObject("group") ?: chapter.optJSONObject("scanlation_group")
-        group?.optIntOrNull("id")?.let { return "g$it" }
-        group?.optString("name")?.nullIfEmpty()?.let { return "n:${it.lowercase(Locale.US)}" }
-        return if (chapter.optBoolean("isOfficial")) "official" else "unknown"
-    }
-
-    private fun teamNameOf(chapter: JSONObject): String {
-        val group = chapter.optJSONObject("group") ?: chapter.optJSONObject("scanlation_group")
-        return group?.optString("name")?.nullIfEmpty()
-            ?: if (chapter.optBoolean("isOfficial")) "Official" else "Unknown"
-    }
-
-    /** Keep one chapter per number, preferring the most-voted (then newest id). */
-    private fun dedupByNumberAndBranch(chapters: List<JSONObject>): List<JSONObject> {
-    val map = LinkedHashMap<Pair<String, Double>, JSONObject>()
-
-    for (chapter in chapters) {
-        val number = chapter.optDouble("number", 0.0)
-        val branch = teamKeyOf(chapter)
-
-        val key = branch to number
-        val current = map[key]
-
-        if (current == null) {
-            map[key] = chapter
-        } else {
-            val newVotes = chapter.optLong("votes", 0L)
-            val curVotes = current.optLong("votes", 0L)
-
-            val better = newVotes > curVotes ||
-                (newVotes == curVotes &&
-                    chapter.optLong("id", 0L) > current.optLong("id", 0L))
-
-            if (better) {
-                map[key] = chapter
-            }
+    /**
+     * The capture script emits an epoch timestamp (`c`) when the API payload
+     * carried one, and only the site's relative label (`d`, "3 days ago") when
+     * the row was read off the rendered list.
+     */
+    private fun chapterUploadDate(chapter: JSONObject): Long {
+        chapter.optLongOrNull("c")?.let { raw ->
+            return if (raw < SECONDS_TIMESTAMP_LIMIT) raw * 1000L else raw
         }
+        return parseRelativeDate(chapter.optString("d"))
     }
 
-    return map.values.toList()
-}
+    /** The branch a chapter belongs to — its scanlation team. */
+    private fun teamNameOf(group: JSONObject?): String {
+        return group?.optString("name")?.nullIfEmpty()
+            ?: if (group?.optInt("o") == 1) "Official" else "Unknown"
+    }
 
-    private suspend fun loadAllChapters(hashId: String): JSONArray {
+    private suspend fun loadAllChapters(hashId: String): JSONObject {
         val titleUrl = "https://$domain/title/$hashId"
 
-        // The reader page's own chapter-index UI reveals the real endpoint:
-        // GET /api/v1/manga/{hid}/chapters?limit=30&order[number]=desc
-        //     [&group_id=<id>]&page=<n>&_=<cache-buster>
-        // It's paginated at a fixed 30/page and works with or without
-        // group_id, so we can drive it directly from inside the WebView
-        // (which already carries valid Cloudflare-cleared cookies) instead
-        // of relying on clicking "Next" and hoping the SPA issues the right
-        // request. Completion is a hard fact per group (a short page = done),
-        // not a stall-based guess.
-        val direct = evaluateWebViewApiJson(
-            titleUrl,
-            buildDirectChapterFetchScript(hashId),
-            timeoutMs = WEBVIEW_CHAPTERS_TIMEOUT,
-        )
-        val directItems = direct.optJSONArray("items")
-        if (directItems != null && directItems.length() > 0) {
-            return directItems
+        // The title page ships no chapters in `script#initial-data` — the list is
+        // fetched over the signed XHR after hydration — so the page has to render
+        // it for us. [CHAPTER_SCRIPT] scrapes the rendered list and walks the
+        // pager, which is why it doesn't matter that our hooks are installed only
+        // after the first request has already been made and parsed.
+        val response = evaluateWebViewApiJson(titleUrl, CHAPTER_SCRIPT, CHAPTER_WEBVIEW_TIMEOUT)
+        val items = response.optJSONArray("items")
+            ?: throw ParseException("Comix chapter capture returned no items array", titleUrl)
+        // `empty` means the page rendered its "No chapters match." state, i.e. the
+        // title really has none — as opposed to us never seeing it render.
+        if (items.length() == 0 && !response.optBoolean("empty")) {
+            throw ParseException("Comix chapter list did not load", titleUrl)
         }
-
-        // Fallback for the rare case the direct calls come back empty (e.g.
-        // an unexpected block): let the page paginate itself via its own
-        // "Next" button, across all teams.
-        val fallback = evaluateWebViewApiJson(titleUrl, CHAPTER_SCRIPT, timeoutMs = WEBVIEW_CHAPTERS_TIMEOUT)
-        val fallbackItems = fallback.optJSONArray("items")
-        if (fallbackItems != null && fallbackItems.length() > 0) {
-            return fallbackItems
-        }
-
-        // Both attempts genuinely returned nothing — surface it as an error
-        // instead of quietly showing "0 chapters", and include whatever
-        // diagnostics the direct-fetch pass collected (HTTP statuses seen,
-        // parse failures, groups discovered) to make the next fix concrete.
-        val debug = direct.optJSONObject("debug")
-        throw ParseException("Comix returned no chapters for this title (debug: $debug)", titleUrl)
+        return response
     }
-
-    // Builds the direct-fetch chapter script for a specific manga hashId.
-    // Discovers every real group via /groups, then pages through
-    // /chapters?group_id=<id>&page=<n> for each one until a short page (or
-    // an empty one) proves that group is exhausted. Waits for the page's own
-    // bootstrap (including Cloudflare's client-side clearance) to settle
-    // before firing anything, and retries a request a few times if it comes
-    // back as HTML (a challenge page) instead of JSON.
-    private fun buildDirectChapterFetchScript(hashId: String): String {
-        val safeHashId = hashId.replace("\\", "\\\\").replace("\"", "\\\"")
-        return """
-            (async () => {
-                const startTs = Date.now();
-                const DEADLINE_MS = 260000;
-                const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-                const hashId = "$safeHashId";
-                const items = [];
-                const debug = { statuses: {}, parseFailures: 0, networkErrors: 0, groupsFound: 0 };
-
-                const randomToken = () => Math.random().toString(36).slice(2) + Date.now().toString(36);
-
-                const fetchJson = async (url) => {
-                    for (let attempt = 0; attempt < 4; attempt++) {
-                        try {
-                            const res = await fetch(url, { credentials: 'include' });
-                            debug.statuses[res.status] = (debug.statuses[res.status] || 0) + 1;
-                            const text = await res.text();
-                            try {
-                                return JSON.parse(text);
-                            } catch (e) {
-                                debug.parseFailures++;
-                            }
-                        } catch (e) {
-                            debug.networkErrors++;
-                        }
-                        await sleep(1000 * (attempt + 1));
-                    }
-                    return null;
-                };
-
-                // 1) Let the page's own bootstrap — including Cloudflare's
-                // client-side clearance cookie — finish settling before we
-                // fire any requests of our own. Firing immediately on script
-                // injection risks hitting a still-unresolved challenge.
-                if (document.readyState !== 'complete') {
-                    await new Promise((resolve) => {
-                        window.addEventListener('load', resolve, { once: true });
-                        setTimeout(resolve, 8000);
-                    });
-                }
-                await sleep(3000);
-
-                // 2) Discover every real group for this manga.
-                const groupsResp = await fetchJson(
-                    window.location.origin + '/api/v1/manga/' + hashId + '/groups?_=' + randomToken()
-                );
-                const groups = (groupsResp && groupsResp.result && groupsResp.result.items) || [];
-                const groupIds = groups.map((g) => g.id);
-                if (groupIds.indexOf(0) === -1) groupIds.push(0);
-                debug.groupsFound = groups.length;
-
-                // 3) Page through every group directly.
-                const LIMIT = 30;
-                for (const gid of groupIds) {
-                    if (Date.now() - startTs > DEADLINE_MS) break;
-                    let page = 1;
-                    while (Date.now() - startTs < DEADLINE_MS) {
-                        const url = window.location.origin + '/api/v1/manga/' + hashId + '/chapters?limit=' + LIMIT +
-                            '&order[number]=desc&group_id=' + gid + '&page=' + page + '&_=' + randomToken();
-                        const resp = await fetchJson(url);
-                        const arr = resp && resp.result && resp.result.items;
-                        if (!Array.isArray(arr) || arr.length === 0) break;
-                        for (const ch of arr) items.push(ch);
-                        if (arr.length < LIMIT) break;
-                        page += 1;
-                        await sleep(80);
-                    }
-                }
-
-                return JSON.stringify({ items: items, debug: debug });
-            })()
-        """
-    }
-
 
     private fun extractInitialDataPages(document: Document): JSONObject? {
         val raw = document.selectFirst("script#initial-data")?.data()?.nullIfEmpty() ?: return null
@@ -926,6 +808,10 @@ internal class Comix(context: MangaLoaderContext) :
         return if (has(key) && !isNull(key)) optInt(key) else null
     }
 
+    private fun JSONObject.optLongOrNull(key: String): Long? {
+        return if (has(key) && !isNull(key)) optLong(key) else null
+    }
+
     private fun Float.toChapterUrlPart(): String {
         return if (this % 1f == 0f) {
             toInt().toString()
@@ -948,7 +834,20 @@ internal class Comix(context: MangaLoaderContext) :
         private const val ENC_INCREMENT = 1234567891
         private val RELATIVE_DATE_REGEX = Regex("""^(\d+)\s*(s|m|h|d|w|mo|mos|y|yr|yrs|min|mins|sec|secs|hr|hrs|day|days|week|weeks|month|months|year|years)$""")
         private const val WEBVIEW_API_TIMEOUT = 90000L
-        private const val WEBVIEW_CHAPTERS_TIMEOUT = 300000L
+
+        // Chapter collection is not time-boxed: [CHAPTER_SCRIPT] pages until the
+        // site reports the list complete. This is only the ceiling for a WebView
+        // that has stopped responding altogether, so it is deliberately far
+        // higher than any real chapter list should need.
+        private const val CHAPTER_WEBVIEW_TIMEOUT = 600000L
+
+        // How long the script waits for one page to render before deciding the
+        // list has stalled and returning what it already has.
+        private const val CHAPTER_STALL_MS = 45000
+
+        // Below this, a timestamp is seconds rather than milliseconds
+        // (2286-11-20 in seconds, 1973-03-03 in milliseconds).
+        private const val SECONDS_TIMESTAMP_LIMIT = 10_000_000_000L
         private const val CLOUDFLARE_BLOCKED = "CLOUDFLARE_BLOCKED"
         private const val INTERCEPT_RESULT_URL = "https://kotatsu.intercept/result"
         private const val INTERCEPT_ERROR_URL = "https://kotatsu.intercept/error"
@@ -959,120 +858,319 @@ internal class Comix(context: MangaLoaderContext) :
         private const val WEBVIEW_PAGE_ATTEMPTS = 3
         private const val WEBVIEW_PAGE_TIMEOUT = 20000L
 
-        // Loads the full, all-teams chapter list (every scanlation group kept,
-        // not narrowed to a single one — Kotatsu surfaces each group as its
-        // own branch/tab via MangaChapter.branch). The title page itself
-        // calls `/api/v1/manga/{hid}/groups` on load, listing every group
-        // that exists for the manga (e.g. `{result:{items:[{id,name,slug}]}}`).
-        // We can't call that endpoint directly (unsigned requests get
-        // blocked), but we capture it from this same WebView session and use
-        // "have we seen a chapter from every known group id yet" as a real
-        // completion signal — pagination stops quickly once true, and stays
-        // patient otherwise, instead of only ever guessing off a stall timer.
-        // Resolves with `{ items: [...] }`.
-        private const val CHAPTER_SCRIPT = """
+        // Collects the whole chapter list off the title page.
+        //
+        // The script is injected once the page has finished loading, which is
+        // normally *after* the SPA has already fetched and parsed the first page
+        // of chapters — so hooking `JSON.parse`/`fetch`/XHR alone silently loses
+        // it. The rendered list is therefore the primary source (it is there no
+        // matter when we arrive) and the payload hooks only enrich the pages that
+        // are fetched later, while we walk the pager.
+        //
+        // There is no page or item limit: it keeps paging until the site says the
+        // list is complete, and only gives up if a page stops responding for
+        // [CHAPTER_STALL_MS].
+        //
+        // The result crosses back as a URL fragment, so it is emitted in a
+        // compact form — the shared URL prefix and the scanlation groups are sent
+        // once and referenced by index, and absent fields are omitted:
+        //   prefix  shared start of every chapter URL
+        //   groups  [{ id?, name?, o }] — o = 1 when the group's release is official
+        //   items   [{ i: id, n: number, u: url suffix, g: group index,
+        //              v: volume?, t: name?, c: epoch seconds?, d: relative date? }]
+        private val CHAPTER_SCRIPT = """
             (async () => {
-                const original = JSON.parse;
                 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-                const items = [];
-                const seenPages = new Set();
-                const knownGroupIds = new Set();
-                const seenGroupIds = new Set();
-                const startTs = Date.now();
-                const DEADLINE_MS = 280000;
+                // A page turn is quick; only the initial render gets the full
+                // stall allowance.
+                const CLICK_TIMEOUT = 15000;
+                const byId = new Map();
+                const fromPayload = new Set();
 
-                const isChapters = (arr) =>
-                    Array.isArray(arr) && arr.length > 0 && arr[0] &&
-                    arr[0].id !== undefined && arr[0].number !== undefined;
-
-                const isGroups = (arr) =>
-                    Array.isArray(arr) && arr.length > 0 && arr[0] &&
-                    arr[0].id !== undefined && arr[0].number === undefined &&
-                    (arr[0].name !== undefined || arr[0].slug !== undefined);
-
-                const groupIdOf = (ch) => {
-                    if (ch.groupId != null) return String(ch.groupId);
-                    if (ch.group && ch.group.id != null) return String(ch.group.id);
-                    if (ch.scanlation_group && ch.scanlation_group.id != null) return String(ch.scanlation_group.id);
-                    return '0';
+                // Waits for the page to do something, rather than against an
+                // overall budget: a long series may take as many pages as it
+                // takes, we only bail when nothing moves for a whole stall.
+                const waitFor = async (predicate, timeout) => {
+                    const until = Date.now() + (timeout || $CHAPTER_STALL_MS);
+                    while (Date.now() < until) {
+                        if (predicate()) return true;
+                        await sleep(100);
+                    }
+                    return false;
                 };
 
-                const onParsed = (parsed) => {
+                const text = (root, selector) => {
+                    const node = root.querySelector(selector);
+                    return node ? (node.textContent || '').trim() : '';
+                };
+                const number = (raw) => {
+                    const match = /(-?[0-9]+(?:\.[0-9]+)?)/.exec(String(raw || '').replace(/,/g, ''));
+                    return match ? Number(match[1]) : null;
+                };
+                const put = (chapter, isPayload) => {
+                    if (!chapter || chapter.id == null) return;
+                    const key = String(chapter.id);
+                    // Payload rows carry the exact number and a real timestamp,
+                    // so let them replace anything scraped for the same chapter.
+                    if (byId.has(key) && !(isPayload && !fromPayload.has(key))) return;
+                    byId.set(key, chapter);
+                    if (isPayload) fromPayload.add(key);
+                };
+
+                // --- Payload hooks: enrich pages fetched from here on. ---
+                const original = JSON.parse;
+                const isChapterList = (arr) =>
+                    Array.isArray(arr) && arr.length > 0 && arr[0] &&
+                    arr[0].id !== undefined && arr[0].number !== undefined &&
+                    arr[0].url !== undefined;
+                const takePayload = (parsed) => {
                     try {
                         const result = parsed && parsed.result ? parsed.result : parsed;
-                        const arr = result && result.items;
-                        if (isGroups(arr)) {
-                            for (const g of arr) knownGroupIds.add(String(g.id));
-                            return;
-                        }
-                        if (!isChapters(arr)) return;
-                        const meta = (result.meta || result.pagination) || {};
-                        const page = Number(meta.page || 1);
-                        if (!seenPages.has(page)) {
-                            seenPages.add(page);
-                            for (const ch of arr) { items.push(ch); seenGroupIds.add(groupIdOf(ch)); }
+                        const items = result && result.items;
+                        if (!isChapterList(items)) return;
+                        for (const ch of items) {
+                            const group = ch.group || null;
+                            put({
+                                id: ch.id,
+                                number: typeof ch.number === 'number' ? ch.number : number(ch.number),
+                                volume: typeof ch.volume === 'number' ? ch.volume : null,
+                                name: ch.name || null,
+                                url: ch.url || null,
+                                groupId: group && group.id != null ? group.id : null,
+                                groupName: group && group.name ? group.name :
+                                    (ch.isOfficial ? 'Official' : null),
+                                official: !!ch.isOfficial,
+                                createdAt: typeof ch.createdAt === 'number' ? ch.createdAt : null,
+                                date: ch.createdAtFormatted || null
+                            }, true);
                         }
                     } catch (e) {}
                 };
-
-                JSON.parse = function () { const p = original.apply(this, arguments); onParsed(p); return p; };
+                JSON.parse = function () {
+                    const parsed = original.apply(this, arguments);
+                    takePayload(parsed);
+                    return parsed;
+                };
                 if (typeof window.fetch === 'function') {
-                    const of = window.fetch;
+                    const originalFetch = window.fetch;
                     window.fetch = function () {
-                        return of.apply(this, arguments).then((res) => {
-                            try { res.clone().text().then((t) => { try { onParsed(original(t)); } catch (e) {} }).catch(() => {}); } catch (e) {}
-                            return res;
+                        return originalFetch.apply(this, arguments).then((response) => {
+                            try {
+                                response.clone().text().then((body) => {
+                                    try { takePayload(original(body)); } catch (e) {}
+                                }).catch(() => {});
+                            } catch (e) {}
+                            return response;
                         });
                     };
                 }
-                const os = XMLHttpRequest.prototype.send;
+                const originalSend = XMLHttpRequest.prototype.send;
                 XMLHttpRequest.prototype.send = function () {
-                    this.addEventListener('load', function () { try { onParsed(original(this.responseText)); } catch (e) {} });
-                    return os.apply(this, arguments);
+                    this.addEventListener('load', function () {
+                        try { takePayload(original(this.responseText)); } catch (e) {}
+                    });
+                    return originalSend.apply(this, arguments);
                 };
 
-                const clickNext = (onFail) => {
-                    let tries = 0;
-                    const iv = setInterval(() => {
-                        let btn = document.querySelector('.mchap-foot button[aria-label*=Next]');
-                        if (!btn) {
-                            const buttons = document.querySelectorAll('button');
-                            for (const b of buttons) {
-                                const label = (b.getAttribute('aria-label') || '') + ' ' + (b.textContent || '');
-                                if (/next/i.test(label) && !b.disabled) { btn = b; break; }
-                            }
-                        }
-                        if (btn && !btn.disabled) { btn.click(); clearInterval(iv); }
-                        else if (++tries > 150) { clearInterval(iv); if (onFail) onFail(); }
-                    }, 100);
-                };
-
-                // 1) Wait for the page's own first request(s) — groups and/or
-                // the first chapter page usually arrive together.
-                for (let i = 0; i < 150 && items.length === 0; i++) await sleep(100);
-
-                // 2) Paginate through every team via the "Next" button.
-                // Once every known group id has shown up at least once, stop
-                // as soon as things stall briefly; otherwise stay patient —
-                // we know for a fact there's more to find.
-                let last = Date.now(), lastN = items.length, stop = false;
-                clickNext(() => { stop = true; });
-                while (Date.now() - startTs < DEADLINE_MS) {
-                    if (items.length !== lastN) {
-                        lastN = items.length;
-                        last = Date.now();
-                        stop = false;
-                        if (seenPages.size < 3000) clickNext(() => { stop = true; });
+                // --- The rendered list: always available, whatever our timing. ---
+                const scrape = () => {
+                    const rows = document.querySelectorAll('.mchap-list .mchap-item');
+                    for (const row of rows) {
+                        const link = row.querySelector('a.mchap-row__primary');
+                        const href = link ? link.getAttribute('href') : null;
+                        if (!href) continue;
+                        // The id leads the last path segment; matching it
+                        // anywhere would pick up a title slug that starts with
+                        // digits instead, collapsing every chapter into one.
+                        const slug = href.split('?')[0].split('/').filter(Boolean).pop() || '';
+                        const idMatch = /^(\d+)-/.exec(slug);
+                        if (!idMatch) continue;
+                        const groupLink = row.querySelector('a.mchap-row__group');
+                        const groupNode = groupLink || row.querySelector('.mchap-row__group');
+                        const groupId = groupLink
+                            ? /\/groups\/(\d+)/.exec(groupLink.getAttribute('href') || '')
+                            : null;
+                        const groupName = groupNode ? (groupNode.textContent || '').trim() : '';
+                        put({
+                            id: Number(idMatch[1]),
+                            number: number(text(row, '.mchap-row__ch')),
+                            volume: number(text(row, '.mchap-row__vol')),
+                            name: text(row, '.mchap-row__title') || null,
+                            url: href,
+                            groupId: groupId ? Number(groupId[1]) : null,
+                            groupName: groupName || null,
+                            official: !!(groupNode && groupNode.classList.contains('is-official')),
+                            createdAt: null,
+                            date: text(row, '.mchap-row__time') || null
+                        }, false);
                     }
-                    const allGroupsSeen = knownGroupIds.size > 0 &&
-                        Array.from(knownGroupIds).every((g) => seenGroupIds.has(g));
-                    const stallLimit = allGroupsSeen ? 4000 : 10000;
-                    const idleLimit = allGroupsSeen ? 8000 : 20000;
-                    if (stop && (Date.now() - last) > stallLimit) break;
-                    if (items.length > 0 && (Date.now() - last) > idleLimit) break;
-                    await sleep(100);
+                    return rows.length;
+                };
+
+                // --- Walk the pager. ---
+                // `.mchap-foot__hint` reads "Showing 21 to 40 of 300 items", so it
+                // is both the progress marker and the signal that a click landed.
+                const hint = () => text(document, '.mchap-foot__hint');
+                const isComplete = () => {
+                    const match = /Showing\s+[\d,]+\s+to\s+([\d,]+)\s+of\s+([\d,]+)/i.exec(hint());
+                    if (!match) return false;
+                    return Number(match[1].replace(/,/g, '')) >= Number(match[2].replace(/,/g, ''));
+                };
+                const currentPage = () => {
+                    const active = document.querySelector('.mchap-foot .npager button.npager__num.is-active');
+                    const marked = active ? Number((active.textContent || '').trim()) : NaN;
+                    if (marked > 0) return marked;
+                    const match = /Showing\s+([\d,]+)\s+to\s+([\d,]+)/i.exec(hint());
+                    if (!match) return 1;
+                    const from = Number(match[1].replace(/,/g, ''));
+                    const to = Number(match[2].replace(/,/g, ''));
+                    const size = to - from + 1;
+                    return size > 0 ? Math.floor((from - 1) / size) + 1 : 1;
+                };
+
+                /**
+                 * The pager only draws its Next arrow while the numeric window
+                 * has not yet reached the final page, so Next is already gone on
+                 * the second-to-last page — and on every series short enough to
+                 * fit the whole window, it never appears at all. The numbered
+                 * button for the following page is always on screen though, so
+                 * paging by number is what actually reaches the end.
+                 */
+                const nextButton = () => {
+                    const buttons = document.querySelectorAll('.mchap-foot .npager button');
+                    const wanted = currentPage() + 1;
+                    for (const button of buttons) {
+                        if (button.disabled) continue;
+                        if (Number((button.textContent || '').trim()) === wanted) return button;
+                    }
+                    for (const button of buttons) {
+                        if (button.disabled) continue;
+                        const label = button.getAttribute('aria-label') || '';
+                        if (/next/i.test(label)) return button;
+                    }
+                    return null;
+                };
+                const firstButton = () => {
+                    const buttons = document.querySelectorAll('.mchap-foot .npager button');
+                    for (const button of buttons) {
+                        if (button.disabled) continue;
+                        const label = button.getAttribute('aria-label') || '';
+                        if (/first/i.test(label)) return button;
+                    }
+                    return null;
+                };
+                const total = () => {
+                    const match = /of\s+([\d,]+)\s+items/i.exec(hint());
+                    return match ? Number(match[1].replace(/,/g, '')) : 0;
+                };
+                const isEmptyState = () => !!document.querySelector('.mpage__chapters .uempty');
+                const hasRows = () => !!document.querySelector('.mchap-list .mchap-item');
+
+                // Identifies which rows are on screen, so a page is only read
+                // once it has stopped changing — scraping the instant the first
+                // row appears can catch a half-rendered list.
+                const rowSignature = () => {
+                    const rows = document.querySelectorAll('.mchap-list .mchap-item a.mchap-row__primary');
+                    let signature = rows.length + ':';
+                    for (const row of rows) signature += (row.getAttribute('href') || '') + ',';
+                    return signature;
+                };
+                const settle = async () => {
+                    let previous = null;
+                    for (let i = 0; i < 100; i++) {
+                        const current = rowSignature();
+                        if (previous !== null && current === previous) return;
+                        previous = current;
+                        await sleep(100);
+                    }
+                };
+
+                const walk = async () => {
+                    while (!isComplete()) {
+                        const button = nextButton();
+                        if (!button) break;
+                        const before = hint();
+                        // Read the page being left as well, so a click that
+                        // lands late cannot cost the rows already on screen.
+                        scrape();
+                        button.click();
+                        // A click that does not register would otherwise cost a
+                        // whole page, so give it one more go before bailing out.
+                        if (!await waitFor(() => hint() !== before, CLICK_TIMEOUT)) {
+                            const retry = nextButton();
+                            if (!retry) break;
+                            retry.click();
+                            if (!await waitFor(() => hint() !== before, CLICK_TIMEOUT)) break;
+                        }
+                        await settle();
+                        scrape();
+                    }
+                };
+
+                await waitFor(() => hasRows() || isEmptyState());
+                await settle();
+                scrape();
+                await walk();
+
+                // The site reports how many chapters exist, so a short result
+                // means a click never landed and a whole page was skipped.
+                // Rewinding and walking once more recovers it.
+                const expected = total();
+                if (expected > 0 && byId.size < expected) {
+                    const first = firstButton();
+                    if (first) {
+                        first.click();
+                        await waitFor(() => /Showing\s+1\s+to/i.test(hint()));
+                        await settle();
+                        scrape();
+                        await walk();
+                    }
                 }
-                return JSON.stringify({ items: items });
+
+                // --- Compact the result for the fragment-URL trip back. ---
+                const collected = [...byId.values()];
+                let prefix = collected.length ? String(collected[0].url || '') : '';
+                for (const chapter of collected) {
+                    const url = String(chapter.url || '');
+                    let i = 0;
+                    while (i < prefix.length && i < url.length && prefix[i] === url[i]) i++;
+                    prefix = prefix.slice(0, i);
+                }
+
+                const groups = [];
+                const groupIndex = new Map();
+                const items = collected.map((chapter) => {
+                    const official = chapter.official ? 1 : 0;
+                    const key = (chapter.groupId != null ? 'i' + chapter.groupId : 'n' + (chapter.groupName || '')) +
+                        '|' + official;
+                    let g = groupIndex.get(key);
+                    if (g === undefined) {
+                        g = groups.length;
+                        groupIndex.set(key, g);
+                        const entry = { o: official };
+                        if (chapter.groupId != null) entry.id = chapter.groupId;
+                        if (chapter.groupName) entry.name = chapter.groupName;
+                        groups.push(entry);
+                    }
+                    const row = {
+                        i: chapter.id,
+                        n: chapter.number,
+                        u: String(chapter.url || '').slice(prefix.length),
+                        g: g
+                    };
+                    if (chapter.volume != null) row.v = chapter.volume;
+                    if (chapter.name) row.t = chapter.name;
+                    if (chapter.createdAt != null) row.c = chapter.createdAt;
+                    else if (chapter.date) row.d = chapter.date;
+                    return row;
+                });
+
+                return JSON.stringify({
+                    prefix: prefix,
+                    groups: groups,
+                    items: items,
+                    empty: items.length === 0 && isEmptyState()
+                });
             })()
         """
 
